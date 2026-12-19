@@ -1,4 +1,4 @@
-# silkcc — ANSI C90 構文コンパイラ for SILK OS
+# silkcc — ANSI C90 構文コンパイラ for SILK OS(バイブコーディング)
 
 SILK Arc1 向けの既存ターゲットを維持しつつ、POSIX風の端末・ファイルAPIとCのポインタ/メモリモデルを扱う新しい `silk-ext1` ターゲットを追加したコンパイラです。
 
