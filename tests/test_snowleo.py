@@ -35,19 +35,23 @@ class SnowleoTests(unittest.TestCase):
             if not ln:
                 continue
             head = ln.split(' ', 1)[0]
-            self.assertTrue(head in allowed or head == 'LAB' or re.match(r'^45\S+$', head), ln)
+            self.assertTrue(head in allowed or re.match(r'^45\S+$', head), ln)
         self.assertNotIn('/n', text)
 
-    def test_labels_emit_both_lookup_forms(self):
+    def test_labels_are_only_45_lines(self):
         text, _ = build('int main(void){ int i=0; while(i<2) i++; return i; }')
         lines = text.split('\n')
-        for ln in lines:
-            if ln.startswith('LAB '):
-                self.assertIn('45' + ln[4:], lines)
+        self.assertFalse([ln for ln in lines if ln.startswith('LAB ')])
+        self.assertTrue([ln for ln in lines if re.match(r'^45\S+$', ln)])
+
+    def test_comparison_results_are_1_and_0(self):
+        text, _ = build('int main(void){ return 1 < 2; }')
+        self.assertNotIn('TRUE', text)
+        self.assertNotIn('FALSE', text)
 
     def test_if_compares_ram_values_not_immediates(self):
         out, _ = run('int main(void){ int a=5; int b=5; int c=6; printf("%d %d\\n", a==b, a==c); return 0; }')
-        self.assertEqual(out, ['TRUE FALSE'])
+        self.assertEqual(out, ['1 0'])
 
     def test_printf_putchar_and_flush_at_exit(self):
         out, _ = run('int main(void){ putchar(72); putchar(105); putchar(10); putchar(33); return 0; }')
@@ -70,7 +74,7 @@ class SnowleoTests(unittest.TestCase):
 
     def test_malloc_failure_returns_null(self):
         out, _ = run('int main(void){ int *p = malloc(5000); printf("%d\\n", p == 0); return 0; }')
-        self.assertEqual(out, ['TRUE'])
+        self.assertEqual(out, ['1'])
 
     def test_getchar_uses_input_any_and_returns_char_code(self):
         src = 'int main(void){ int c = getchar(); printf("%d\\n", c); return 0; }'

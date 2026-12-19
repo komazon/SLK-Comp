@@ -4,10 +4,11 @@ Python で再現した検証用VM。コンパイラ出力(--target snowleo)の�
 
 sb3 の挙動をそのまま再現している点(仕様書と異なる部分):
   * IF(10) は引数を RAM アドレスではなく即値として比較する
-  * JMP(9) は prog から "LAB 名前"、JT/JF(40/41) は "45名前" の行を探す
+  * JMP(9) も JT/JF(40/41) も prog から "45名前" の行を探す (Snowleo_Kernel_1.sb3)
+  * IF(10)/DEKAI(23) の結果は TRUE/FALSE ではなく 1/0
   * D(38)/Y(39) は値を返り1に置く
   * 未知コード(例: "LAB x", "45x")は何もしない
-  * LFILE(15) の返り3は常に空
+  * LFILE(15) の返り3は各行の前に /n が付く
 使い方: python tools/snowleo_vm.py prog.silk [--ram 1024] [--stdin "text"]
 """
 import argparse
@@ -184,14 +185,15 @@ class Kernel:
                     break
             self.setram(R(p2), s); ret()
         elif n == 9:
-            self.PC = self.itemnum('LAB ' + str(R(p2))); ret()
+            self.PC = self.itemnum('45' + str(R(p2))); ret()
         elif n == 10:
-            ret('0', 'TRUE' if eq(p2, p3) else 'FALSE')
+            ret('0', '1' if eq(p2, p3) else '0')
         elif n in (11, 13, 14, 16):
             ret()
         elif n == 15:
             lines = self.files.get(R(p2), '')
-            ret('0', str(len(lines.split('/n'))) if lines else '0', '')
+            parts = lines.split('/n') if lines else []
+            ret('0', str(len(parts)), ''.join('/n' + x for x in parts))
         elif n == 17:
             self.files[R(p2)] = R(p3); ret()
         elif n == 31:
@@ -209,7 +211,7 @@ class Kernel:
         elif n == 22:
             pass
         elif n == 23:
-            ret('0', 'TRUE' if cmp(R(p2), R(p3)) < 0 else 'FALSE')
+            ret('0', '1' if cmp(R(p2), R(p3)) < 0 else '0')
         elif n == 24:
             ret('1')
         elif n == 25:
@@ -255,7 +257,9 @@ class Kernel:
         elif n == 41:
             if not eq(R(p2), R(p3)):
                 self.PC = self.itemnum('45' + str(R(p4)))
-        elif n == 42 or n == 12 or n == 43 or n == 44:
+        elif n == 12:
+            ret('0', '0', '')
+        elif n == 42 or n == 43 or n == 44:
             ret()
 
     def ret_list(self):

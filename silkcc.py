@@ -22,7 +22,7 @@ def main():
     ap.add_argument('input')
     ap.add_argument('-o', '--output', help='出力ファイル(省略時は標準出力)')
     ap.add_argument('--map', action='store_true', help='RAMマップを stderr に出す')
-    ap.add_argument('--target', choices=['arc1', 'silk-ext1', 'silk-os', 'snowleo'], default='arc1',
+    ap.add_argument('--target', choices=['arc1', 'silk-ext1', 'silk-os', 'snowleo'], default='snowleo',
                     help='出力先OS ABI (arc1=従来 / silk-ext1=拡張RAM・端末・ファイル・heap API / snowleo=Snowleo_Kernel.sb3 の数値コード命令)')
     ap.add_argument('--ram', type=int, default=None, metavar='N',
                     help='静的RAM容量 (arc1既定10240 / silk-ext1既定1048600（65535はerrno、最終セルはマップヘッダ） / snowleo既定1024（末尾2セルはerrno・マップヘッダ）)')

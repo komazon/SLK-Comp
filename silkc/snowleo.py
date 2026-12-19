@@ -13,7 +13,7 @@ sb3 は改変しないので、コンパイラが次を行う:
 3. sb3 の挙動が仕様書と違う命令を、同じ結果になるよう補正
      IF  : sb3 は引数を即値比較する -> JT で RAM 値比較に展開
      D/Y : sb3 は値を返り1に置く     -> OURAI + RAMO で返り2へ移す
-     LAB : JMP は "LAB 名前"、JT/JF は "45名前" の行を探す -> 2行出力
+     LAB : JMP/JT/JF とも "45名前" の行を探す -> ラベルは 45名前 の1行
 """
 from .lexer import CompileError
 
@@ -73,10 +73,8 @@ class Lowerer:
         for line in lines:
             used[line.split(' ', 1)[0]] = True
         self.used = used
-        if 'LFILE' in used:
-            self.note('lfile', 'LFILE: sb3 は返り2(行数)のみ有効で、返り3(本文)が常に空になる実装のため、readfile の本文は取得できません(sb3改変禁止のため補完不可)')
-        if 'LS' in used:
-            self.note('ls', 'LS: sb3 は返り2を最後のファイル名で上書きする実装のため、件数・一覧は正しく取得できません(sb3改変禁止のため補完不可)')
+        if used.keys() & {'LFILE', 'LS'}:
+            self.note('lfile', 'LFILE/LS: Snowleo_Kernel_1.sb3 の返り3は各行の前に /n が付く形式(先頭にも /n)です')
         out = []
         if used.keys() & {'HALLOC', 'HCALLOC', 'HFREE'}:
             # 起動時にヒープ開始位置を RAM[map_cell](静的領域終端)+1 に設定
@@ -91,7 +89,14 @@ class Lowerer:
         routines = self.routines()
         if routines:
             out += routines
-        return out
+        # Snowleo_Kernel_1.sb3 の DEKAI は TRUE/FALSE ではなく 1/0 を返す。
+        # コンパイラ内部の真偽値表現(TRUE/FALSE)をここで 1/0 に統一する
+        res = []
+        for ln in out:
+            if ln.startswith('RAMI ') and (ln.endswith('"TRUE"') or ln.endswith('"FALSE"')):
+                ln = ln[:ln.rindex('"', 0, len(ln) - 1)] + ('"1"' if ln.endswith('"TRUE"') else '"0"')
+            res.append(ln)
+        return res
 
     def flush_call(self):
         if 'CPUTC' in self.used:
@@ -106,8 +111,8 @@ class Lowerer:
             t, e = self.g.newlabel(), self.g.newlabel()
             scr, res = self.cell('scr'), self.cell('ifres')
             return [f'RAMI {scr}"{t}"', f'JT {a[0]} {a[1]} {scr}',
-                    f'RAMI {res}"FALSE"', f'RAMI {scr}"{e}"', f'JMP {scr}',
-                    f'LAB {t}', f'RAMI {res}"TRUE"', f'LAB {e}', f'RAMO {res}']
+                    f'RAMI {res}"0"', f'RAMI {scr}"{e}"', f'JMP {scr}',
+                    f'LAB {t}', f'RAMI {res}"1"', f'LAB {e}', f'RAMO {res}']
         if op in ('D', 'Y'):
             tmp = self.cell('datev')
             self.note('dy', 'D/Y: sb3 は値を返り1に置くため OURAI+RAMO で返り2へ移して生成')
@@ -252,7 +257,7 @@ class Lowerer:
 
 def encode(gen, lines):
     """名前付き命令列 -> Snowleo Kernel 数値コード列。
-    ラベルは JMP用/JT・JF用の2行にする。未変換命令は誤動作防止のため拒否する。"""
+    ラベルは 45名前 の1行にする(Snowleo_Kernel_1.sb3 は JMP も 45名前 を検索)。未変換命令は誤動作防止のため拒否する。"""
     out, labels = [], {}
     for line in lines:
         op, _, rest = line.partition(' ')
@@ -262,8 +267,7 @@ def encode(gen, lines):
             if low in labels and labels[low] != name:
                 raise CompileError(f'ラベル {labels[low]} と {name} は大文字小文字しか違わず、sb3の検索で衝突します')
             labels[low] = name
-            out.append(f'LAB {name}')    # sb3 の JMP が "LAB 名前" を検索。実行時は未知コードで no-op
-            out.append(f'45{name}')      # sb3 の JT/JF が "45名前" を検索。同じく no-op
+            out.append(f'45{name}')      # sb3 の JMP/JT/JF はいずれも "45名前" を検索。実行時は未知コードで no-op
             continue
         if op not in KERNEL_OPCODES:
             # A silent PLUS 0 0 fallback produces a syntactically valid but

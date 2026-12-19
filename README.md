@@ -120,7 +120,7 @@ silkcc make SOURCE=kilo.c TARGET=silk-ext1 OUTPUT=kilo-ext1.silk
 
 ## Snowleo Kernel 向けターゲット (`snowleo`)
 
-`Snowleo_Kernel.sb3` の `基礎` ブロックに合わせた数値コード命令を出力します(sb3は改変しません)。
+`Snowleo_Kernel_1.sb3` の `基礎` ブロックに合わせた数値コード命令を出力します(sb3は改変しません)。`--target` 省略時の既定です。
 
 ```sh
 python silkcc.py prog.c --target snowleo -o prog.silk            # 既定RAM 1024

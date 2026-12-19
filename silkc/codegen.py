@@ -555,8 +555,9 @@ class Codegen:
         if self.snowleo:
             from . import snowleo as _sn
             rest = _sn.Lowerer(self).lower(rest)     # consts/nperm を確定させるため init より前に展開
+        _tf = {'TRUE': '1', 'FALSE': '0'} if self.snowleo else {}   # snowleo の DEKAI は 1/0 を返す
         init = [
-            f'RAMI {a}"{t}"'
+            f'RAMI {a}"{_tf.get(t, t)}"'
             for t, a in sorted(self.consts.items(), key=lambda x: x[1])
             if '/n' not in t
         ]
