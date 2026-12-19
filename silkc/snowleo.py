@@ -8,7 +8,9 @@ sb3 は改変しないので、コンパイラが次を行う:
      HALLOC/HCALLOC/HFREE : RAM上の first-fit ソフトウェアヒープ
      TGETC                 : INPUT (終了キー any)
      TVSIZE : 定数返し
-     TKEYHIT/PENDOT/RAMKANRI : SB3に同等機能がないためコンパイルエラー
+     PENDOT : 命令50(即値のみ)。引数が定数のときだけ対応
+     TGETC/TKEYHIT : カーネルが RAM[1] に書き込むキー入力を使用
+     RAMKANRI : SB3に同等機能がないためコンパイルエラー
      CPUTC                 : 行バッファ(CAT) + PRINT
 3. sb3 の挙動が仕様書と違う命令を、同じ結果になるよう補正
      IF  : sb3 は引数を即値比較する -> JT で RAM 値比較に展開
@@ -27,6 +29,7 @@ KERNEL_OPCODES = {
     'APPEND': 31, 'PWD': 32, 'RAND': 33, 'H': 34, 'M': 35, 'S': 36,
     'MO': 37, 'D': 38, 'Y': 39, 'JT': 40, 'JF': 41, 'PROG': 42,
     'NSPLIT': 43, 'HIKI': 44,
+    'PENDOT_RAW': 50,   # 色(#RRGGBB)・X・Y を即値で受け取りペンで1点描く
 }
 
 SNOWLEO_RAM_DEFAULT = 1024   # sb3 の ram容量 変数の値
@@ -82,6 +85,8 @@ class Lowerer:
             out += [f'RAMO {self.cell("brk")}'] + self.ret_to(self.cell('hb'), 2)
         if used.keys() & {'CPUTC', 'TGETC'}:
             out += [f'RAMI {self.cell("tbl")}"{PRINTABLE}"']
+        if used.keys() & {'TGETC', 'TKEYHIT'}:
+            out += [f'RAMI {self.cell("kpb")}""', f'RAMI {self.cell("kpi")}"1"', f'RAMI {self.cell("krel")}"0"']
         if 'CPUTC' in used:
             out += [f'RAMI {self.cell("lb")}""']
         for line in lines:
@@ -126,15 +131,46 @@ class Lowerer:
         if op == 'HFREE':
             return [f'RAMO {a[0]}'] + self.ret_to(self.cell('hp'), 2) + self.call('RT_HFREE', self.cell('hret'))
         if op == 'TGETC':
-            self.note('tgetc', 'TGETC: sb3 に無いため INPUT(終了キー any) + 文字->コード変換(RT_ORD)へ展開。'
-                              'Enter/BackSpace/矢印は文字が入らず空になるため 10 として扱う。大文字小文字はsb3のequalsが区別しないため小文字を優先')
-            ch = self.cell('ordin')
-            return (self.flush_call() + [f'INPUT {a[0]} {self.c("any")} {a[2]}', f'RAMOK {a[0]}'] + self.ret_to(ch, 2)
-                    + self.call('RT_ORD', self.cell('oret')) + [f'RAMIK {a[0]}"{self.cell("ordout")}"'])
+            self.note('tgetc', 'TGETC: カーネルが RAM[1] に常時書き込む現在のキー(文字・/e[A等の矢印・/r・^a・\\x08)を読み、'
+                              '文字コードに変換して1文字ずつ返す(ESC=27, Enter=13, Ctrl+英字=1~26, BackSpace=8)。'
+                              '押しっぱなしのキーリピートは無く、離してから次のキーを受け付ける')
+            return (self.flush_call() + self.call('RT_GETKEY', self.cell('kret'))
+                    + [f'RAMIK {a[0]}"{self.cell("ordout")}"'])
         if op == 'TKEYHIT':
-            raise CompileError('TKEYHIT は Snowleo Kernel に非ブロッキング入力命令がないため再現できません')
+            self.note('tkeyhit', 'TKEYHIT: RAM[1](カーネルのキー入力)と未消費の入力を調べて 1/0 を返す')
+            g = self.g
+            pb, pi, pl, rel, k, t, res = (self.cell(x) for x in ('kpb', 'kpi', 'kpl', 'krel', 'kk', 'kt', 'khr'))
+            lyes, lno, lend = g.newlabel(), g.newlabel(), g.newlabel()
+            scr = self.cell('scr')
+            one = self.c('1')
+
+            def jt_(cond, lab): return [f'RAMI {scr}"{lab}"', f'JT {cond} {self.c("TRUE")} {scr}']
+
+            def jf_(cond, lab): return [f'RAMI {scr}"{lab}"', f'JF {cond} {self.c("TRUE")} {scr}']
+
+            def goto_(lab): return [f'RAMI {scr}"{lab}"', f'JMP {scr}']
+            L = [f'LEN {pb}'] + self.ret_to(pl, 2) + [f'DEKAI {pl} {pi}'] + self.ret_to(t, 2) + jf_(t, lyes)
+            L += ['RAMO 1'] + self.ret_to(k, 2) + [f'IF {k} {self.c("")}'] + self.ret_to(t, 2) + jf_(t, lno)
+            L += [f'RAMI {rel}"0"', f'RAMI {res}"0"'] + goto_(lend)
+            L += [f'LAB {lno}', f'IF {rel} {self.c("0")}'] + self.ret_to(t, 2) + jt_(t, lyes)
+            L += [f'RAMI {res}"0"'] + goto_(lend)
+            L += [f'LAB {lyes}', f'RAMI {res}"1"', f'LAB {lend}', f'RAMO {res}']
+            out = []
+            for ln in L:
+                out += self.lower_one(ln) if ln.startswith('IF ') else [ln]
+            return out
         if op == 'PENDOT':
-            raise CompileError('PENDOT は Snowleo Kernel に描画命令がないため再現できません')
+            # Snowleo_Kernel_bfb350.sb3 の命令50は色・X・Yを RAM ではなく「即値」で受け取る。
+            # そのため引数がコンパイル時定数(リテラル)のときだけ描画できる。
+            rev = {cell: text for text, cell in self.g.consts.items()}
+            try:
+                color, x, y = (rev[int(v)] for v in a[:3])
+                rgb = int(color)
+                float(x), float(y)
+            except (KeyError, ValueError, IndexError):
+                raise CompileError('PENDOT の引数(色・X・Y)は定数(リテラル)のみ対応です。'
+                                   'Snowleo Kernel の命令50は RAM の値ではなく即値を受け取るためです')
+            return [f'PENDOT_RAW #{rgb & 0xFFFFFF:06X} {x} {y}']
         if op == 'TVSIZE':
             return [f'RAMO {self.c("480")} {self.c("360")}']
         if op == 'RAMKANRI':
@@ -248,6 +284,49 @@ class Lowerer:
             R += [f'LAB {Lfound}'] + arith('PLUS', I, self.c('31'), OUT) + goto(Lend)
             R += [f'LAB {Lnone}', f'RAMI {OUT}"63"']
             R += [f'LAB {Lend}', f'JMP {self.cell("oret")}']
+        if 'TGETC' in u:
+            PB, PI, PL, REL, K, C1, C2, T, OUT, CH = (self.cell(x) for x in
+                ('kpb', 'kpi', 'kpl', 'krel', 'kk', 'kc1', 'kc2', 'kt', 'ordout', 'ordin'))
+            KR, OR_ = self.cell('kret'), self.cell('oret')
+            L = {n: g.newlabel() for n in ('parse', 'wait', 'rel', 'reldone', 'got', 'caret', 'bs', 'plain', 'esc', 'cr',
+                                           'ctl', 'ctl0', 'done', 'sl_alone')}
+            em, wait = self.c(''), self.c('0.01')
+
+            def eq(a, b, dst): return [f'IF {a} {b}'] + self.ret_to(dst, 2)
+            R += ['LAB RT_GETKEY', f'LEN {PB}'] + self.ret_to(PL, 2) + less(PL, PI, T) + jf(T, L['parse'])
+            R += eq(REL, zero, T) + jt(T, L['wait'])
+            R += [f'LAB {L["rel"]}', 'RAMO 1'] + self.ret_to(K, 2) + eq(K, em, T) + jt(T, L['reldone'])
+            R += [f'WAIT {wait}'] + goto(L['rel'])
+            R += [f'LAB {L["reldone"]}', f'RAMI {REL}"0"']
+            R += [f'LAB {L["wait"]}', 'RAMO 1'] + self.ret_to(K, 2) + eq(K, em, T) + jf(T, L['got'])
+            R += [f'WAIT {wait}'] + goto(L['wait'])
+            R += [f'LAB {L["got"]}'] + copy(PB, K) + [f'RAMI {PI}"1"', f'RAMI {REL}"1"']
+            R += [f'LAB {L["parse"]}', f'SUBSTR {PB} {PI}'] + self.ret_to(C1, 2) + arith('PLUS', PI, one, PI)
+            R += eq(C1, self.c('/'), T) + jf(T, L['caret'])
+            R += [f'SUBSTR {PB} {PI}'] + self.ret_to(C2, 2)
+            R += eq(C2, self.c('e'), T) + jt(T, L['esc']) + eq(C2, self.c('r'), T) + jt(T, L['cr'])
+            R += [f'RAMI {OUT}"47"'] + goto(L['done'])
+            R += [f'LAB {L["esc"]}'] + arith('PLUS', PI, one, PI) + [f'RAMI {OUT}"27"'] + goto(L['done'])
+            R += [f'LAB {L["cr"]}'] + arith('PLUS', PI, one, PI) + [f'RAMI {OUT}"13"'] + goto(L['done'])
+            R += [f'LAB {L["caret"]}'] + eq(C1, self.c('^'), T) + jf(T, L['bs'])
+            R += [f'SUBSTR {PB} {PI}'] + self.ret_to(C2, 2) + eq(C2, em, T) + jf(T, L['ctl'])
+            R += [f'RAMI {OUT}"94"'] + goto(L['done'])
+            R += [f'LAB {L["ctl"]}'] + arith('PLUS', PI, one, PI) + eq(C2, self.c('['), T) + jf(T, L['ctl0'])
+            R += [f'RAMI {OUT}"27"'] + goto(L['done'])
+            R += [f'LAB {L["ctl0"]}'] + copy(CH, C2) + self.call('RT_ORD', OR_) + arith('MYEPT', OUT, self.c('96'), OUT)
+            R += goto(L['done'])
+            R += [f'LAB {L["bs"]}'] + eq(C1, self.c('\\'), T) + jf(T, L['plain'])
+            R += [f'SUBSTR {PB} {PI}'] + self.ret_to(C2, 2) + eq(C2, self.c('x'), T) + jf(T, L['sl_alone'])
+            R += arith('PLUS', PI, self.c('3'), PI) + [f'RAMI {OUT}"8"'] + goto(L['done'])
+            R += [f'LAB {L["sl_alone"]}', f'RAMI {OUT}"92"'] + goto(L['done'])
+            Lup = g.newlabel()
+            R += [f'LAB {L["plain"]}'] + copy(CH, C1) + self.call('RT_ORD', OR_)
+            # 矢印キー(/e[A など)の最後の英字は大文字。equals は大小を区別できないので位置で判定して -32 する
+            R += less(self.c('4'), PI, T) + jf(T, L['done'])
+            for idx, ch in ((1, '/'), (2, 'e'), (3, '[')):
+                R += [f'SUBSTR {PB} {self.c(str(idx))}'] + self.ret_to(C2, 2) + eq(C2, self.c(ch), T) + jf(T, L['done'])
+            R += arith('MYEPT', OUT, self.c('32'), OUT)
+            R += [f'LAB {L["done"]}', f'JMP {KR}']
         # ルーチン内の IF も展開する
         out = []
         for line in R:

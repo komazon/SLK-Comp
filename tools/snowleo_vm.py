@@ -7,6 +7,7 @@ sb3 の挙動をそのまま再現している点(仕様書と異なる部分):
   * JMP(9) も JT/JF(40/41) も prog から "45名前" の行を探す (Snowleo_Kernel_1.sb3)
   * IF(10)/DEKAI(23) の結果は TRUE/FALSE ではなく 1/0
   * D(38)/Y(39) は値を返り1に置く
+  * RAM[1] はカーネルの常駐スクリプトが現在のキーを書き込む(--keys で再現)
   * 未知コード(例: "LAB x", "45x")は何もしない
   * LFILE(15) の返り3は各行の前に /n が付く
 使い方: python tools/snowleo_vm.py prog.silk [--ram 1024] [--stdin "text"]
@@ -71,7 +72,10 @@ def eq(a, b):
 
 
 class Kernel:
-    def __init__(self, prog, ram=1024, stdin=''):
+    def __init__(self, prog, ram=1024, stdin='', keys=()):
+        self.keys = list(keys)       # RAM[1] に現れるキー文字列(カーネルの常駐キー入力スクリプトの再現)
+        self.cur = ''
+        self.kp = 0
         self.prog = prog
         self.RAM = [''] * (ram + 1)    # 1始まり。[0] は未使用
         self.ret = ['0', '', '', '']
@@ -90,7 +94,25 @@ class Kernel:
         return lst[i] if 1 <= i < len(lst) else ''
 
     def R(self, idx):
+        i = num(idx)
+        if i == 1:
+            return self.keyread()
         return self.item(self.RAM, idx)
+
+    def keyread(self):
+        """RAM[1] は常駐スクリプトが現在押されているキーを書き込む(無押下は空)。
+        空のまま2回読まれたら次のキーが現れ、3回読まれたら離される、として再現する。"""
+        self.kp += 1
+        if self.cur == '':
+            if self.keys and self.kp >= 2:
+                self.cur = self.keys.pop(0)
+                self.kp = 0
+            return self.cur
+        v = self.cur
+        if self.kp >= 3:
+            self.cur = ''
+            self.kp = 0
+        return v
 
     def setram(self, idx, val):
         i = num(idx)
@@ -158,6 +180,8 @@ class Kernel:
             n = int(float(c)) if num(c) == num(c) and c.strip() != '' else None
         except ValueError:
             n = None
+        if n == 50:
+            self.out.append(f'<PEN {p2} {p3} {p4}>'); self.setret(); return
         if n is None or n < 1 or n > 44:
             return
         if n == 1:
@@ -272,11 +296,12 @@ def main():
     ap.add_argument('--ram', type=int, default=1024)
     ap.add_argument('--stdin', default='')
     ap.add_argument('--steps', type=int, default=5_000_000)
+    ap.add_argument('--keys', default='', help='RAM[1] に現れるキー文字列をカンマ区切りで (例: a,/e[A,/r,^c)')
     a = ap.parse_args()
     prog = open(a.file, encoding='utf-8').read().split('\n')
     if prog and prog[-1] == '':
         prog.pop()
-    vm = Kernel(prog, a.ram, a.stdin)
+    vm = Kernel(prog, a.ram, a.stdin, [k for k in a.keys.split(',') if k])
     out = vm.run(a.steps)
     print('\n'.join(out))
     print(f'[steps={vm.steps}]', file=sys.stderr)

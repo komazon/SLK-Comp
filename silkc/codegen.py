@@ -96,7 +96,7 @@ class Codegen:
         self.out = []
         self.consts = {}
         self.native_strings = {}
-        self.nperm = 0
+        self.nperm = 1 if self.snowleo else 0   # snowleo: RAM[1] はカーネルが常にキー入力を書き込むため予約
         self.js_by_owner = {}
         self.labn = 0
         self.ram_map = {}
@@ -2289,7 +2289,12 @@ class Codegen:
             return self.call_silk_ext1_fscanf(args, dest, line)
         if self.target == 'silk-ext1' and name in ('fgetc', 'getc', 'fputc', 'putc', 'fgets', 'fputs'):
             return self.call_silk_ext1_stream(name, args, dest, line)
-        if self.target == 'silk-os' and name in ('snprintf', 'sscanf', 'fprintf'):
+        if self.target == 'silk-os' and name == 'fprintf':
+            # Snowleo/SILK OS の出力先は CLI 1つだけ。stdout/stderr への fprintf は printf と同じ出力にする
+            if len(args) >= 2 and args[0][0] == 'num' and args[0][1] in ('1', '2'):   # stdout=1 / stderr=2
+                return self.printf(args[1:], dest, line)
+            raise CompileError('fprintf は stdout/stderr 宛てのみ対応です(silk-os にはファイルストリームがありません)', line)
+        if self.target == 'silk-os' and name in ('snprintf', 'sscanf'):
             raise CompileError(f'{name} は silk-os では未対応です。silk-ext1 を使用してください', line)
         if (self.target == 'silk-ext1' and name in ('printf', 'snprintf', 'sscanf', 'fprintf')):
             return self.call_extended_variadic(name, args, dest, line)
