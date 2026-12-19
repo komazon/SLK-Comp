@@ -1,0 +1,23 @@
+#!/bin/sh
+# Global entry point for silk-c-comp. Set SILK_C_COMP_HOME to its installation directory.
+set -eu
+if [ -n "${SILK_C_COMP_HOME:-}" ]; then
+    HOME_DIR=$SILK_C_COMP_HOME
+else
+    HOME_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fi
+if [ ! -f "$HOME_DIR/silkcc.py" ]; then
+    echo "error: SILK_C_COMP_HOME does not contain silkcc.py: $HOME_DIR" >&2
+    exit 2
+fi
+if [ "${1:-}" = "make" ]; then
+    exec "${PYTHON:-python3}" "$HOME_DIR/silkcc_make.py" "$@"
+fi
+has_target=0
+for arg in "$@"; do
+    if [ "$arg" = "--target" ]; then has_target=1; break; fi
+done
+if [ "$has_target" -eq 1 ]; then
+    exec "${PYTHON:-python3}" "$HOME_DIR/silkcc.py" "$@"
+fi
+exec "${PYTHON:-python3}" "$HOME_DIR/silkcc.py" --target "${SILKCC_TARGET:-silk-os}" "$@"
