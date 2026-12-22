@@ -17,6 +17,8 @@ sb3 は改変しないので、コンパイラが次を行う:
      D/Y : sb3 は値を返り1に置く     -> OURAI + RAMO で返り2へ移す
      LAB : JMP/JT/JF とも "45名前" の行を探す -> ラベルは 45名前 の1行
 """
+import re
+
 from .lexer import CompileError
 
 # sb3 `基礎` ブロックの分岐表 (equals(%1, N)) と一致させること
@@ -36,6 +38,71 @@ SNOWLEO_RAM_DEFAULT = 1024   # sb3 の ram容量 変数の値
 
 # 32..126 の印字可能ASCII。 " (34) は RAMI の区切り文字なので ' で代用する。
 PRINTABLE = ' !\'#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+
+
+_ANSI_CSI = re.compile(r'\x1b\[([0-9;?]*)([ -/]*)([@-~])')
+_ANSI_BASE = ['000000', 'cd0000', '00cd00', 'cdcd00', '0000ee', 'cd00cd', '00cdcd', 'e5e5e5']
+_ANSI_BRIGHT = ['7f7f7f', 'ff0000', '00ff00', 'ffff00', '5c5cff', 'ff00ff', '00ffff', 'ffffff']
+DEFAULT_TEXT_COLOR = 'ffffff'    # カーネルの CLICOLOR の初期値
+CLEAR_MARK = '\ue000'            # 画面消去(ESC[2J)の目印。呼び出し側が CLEAR 命令にする
+
+
+def _xterm256(n):
+    if n < 8:
+        return _ANSI_BASE[n]
+    if n < 16:
+        return _ANSI_BRIGHT[n - 8]
+    if n < 232:
+        n -= 16
+        lv = [0, 95, 135, 175, 215, 255]
+        return '%02x%02x%02x' % (lv[n // 36], lv[(n // 6) % 6], lv[n % 6])
+    g = 8 + (n - 232) * 10
+    return '%02x%02x%02x' % (g, g, g)
+
+
+def ansi_to_snowleo(text):
+    """標準Cの ANSI エスケープ(printf("\\033[31m...") など)を Snowleo Kernel の \\#RRGGBB| に変換する。
+
+    * 文字色 30~37 / 90~97 / 38;5;n / 38;2;r;g;b / 39(既定色) / 0(リセット) -> \\#RRGGBB|
+    * ESC[2J / ESC[3J (画面消去) は目印 CLEAR_MARK にし、呼び出し側が CLEAR 命令にする
+    * 背景色・太字・反転などカーネルが表現できない指定、カーソル移動は取り除く
+    * 実行時に作られる文字列(%s の中身など)の ESC は対象外
+    """
+    if '\x1b' not in text:
+        return text
+
+    def sgr(match):
+        params, final = match.group(1), match.group(3)
+        if final == 'J' and params in ('2', '3'):
+            return CLEAR_MARK             # 画面消去 -> CLEAR 命令
+        if final != 'm':
+            return ''                     # カーソル移動などは表現できないので捨てる
+        nums = [int(x) if x.isdigit() else 0 for x in (params.split(';') if params else ['0'])]
+        color, i = None, 0
+        while i < len(nums):
+            n = nums[i]
+            if n == 0 or n == 39:
+                color = DEFAULT_TEXT_COLOR
+            elif 30 <= n <= 37:
+                color = _ANSI_BASE[n - 30]
+            elif 90 <= n <= 97:
+                color = _ANSI_BRIGHT[n - 90]
+            elif n in (38, 48):
+                kind = nums[i + 1] if i + 1 < len(nums) else 0
+                if kind == 5 and i + 2 < len(nums):
+                    if n == 38:
+                        color = _xterm256(max(0, min(255, nums[i + 2])))
+                    i += 2
+                elif kind == 2 and i + 4 < len(nums):
+                    if n == 38:
+                        color = '%02x%02x%02x' % tuple(max(0, min(255, v)) for v in nums[i + 2:i + 5])
+                    i += 4
+                else:
+                    i += 1
+            i += 1
+        return '\\#' + color + '|' if color else ''
+    text = _ANSI_CSI.sub(sgr, text)
+    return text.replace('\x1b', '')
 
 
 class Lowerer:
@@ -83,7 +150,7 @@ class Lowerer:
             # 起動時にヒープ開始位置を RAM[map_cell](静的領域終端)+1 に設定
             out += [f'PLUS {g.map_cell} {self.c("1")}'] + self.ret_to(self.cell('brk'), 2)
             out += [f'RAMO {self.cell("brk")}'] + self.ret_to(self.cell('hb'), 2)
-        if used.keys() & {'CPUTC', 'TGETC'}:
+        if used.keys() & {'CPUTC', 'TGETC', 'CCHR'}:
             out += [f'RAMI {self.cell("tbl")}"{PRINTABLE}"']
         if used.keys() & {'TGETC', 'TKEYHIT'}:
             out += [f'RAMI {self.cell("kpb")}""', f'RAMI {self.cell("kpi")}"1"', f'RAMI {self.cell("krel")}"0"']
@@ -130,6 +197,10 @@ class Lowerer:
             return lines + [f'RAMO {self.cell("hr")}']
         if op == 'HFREE':
             return [f'RAMO {a[0]}'] + self.ret_to(self.cell('hp'), 2) + self.call('RT_HFREE', self.cell('hret'))
+        if op == 'CCHR':
+            # 文字コード(32~126)を文字へ。範囲外は SUBSTR が空文字を返すので捨てられる
+            idx = self.cell('cchr')
+            return [f'MYEPT {a[0]} {self.c("31")}'] + self.ret_to(idx, 2) + [f'SUBSTR {self.cell("tbl")} {idx}']
         if op == 'TGETC':
             self.note('tgetc', 'TGETC: カーネルが RAM[1] に常時書き込む現在のキー(文字・/e[A等の矢印・/r・^a・\\x08)を読み、'
                               '文字コードに変換して1文字ずつ返す(ESC=27, Enter=13, Ctrl+英字=1~26, BackSpace=8)。'
@@ -357,5 +428,8 @@ def encode(gen, lines):
                 f'Snowleo Kernel に対応する命令がありません: {op}。'
                 'SB3既存命令への展開が必要です。'
             )
-        out.append(f'{KERNEL_OPCODES[op]} {rest}'.rstrip())
+        line_out = f'{KERNEL_OPCODES[op]} {rest}'.rstrip()
+        if len(line_out) <= 1:
+            line_out += ' 0'     # カーネルは1文字以下の行を実行しないため、引数なしの CLEAR(4) にダミー引数を付ける
+        out.append(line_out)
     return out

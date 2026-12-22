@@ -66,6 +66,15 @@ def unescape(body, line, character=False):
             value = _CHAR_ESC[e]
             out.append(chr(value) if character else _SIMPLE_ESC[e])
             i += 1
+        elif e == 'e':
+            # \e は ESC(27)。ANSIエスケープシーケンス用の GNU 拡張
+            out.append(chr(27))
+            i += 1
+        elif e == '#' and not character:
+            # Snowleo Kernel の文字表示は \#RRGGBB| を描画せず、以降の文字をその色にする。
+            # 文字列リテラル中の "\#008080|" を、そのまま バックスラッシュ + # として扱う
+            out.append('\\#')
+            i += 1
         elif e in '01234567':
             j = i
             while j < min(i + 3, len(body)) and body[j] in '01234567':

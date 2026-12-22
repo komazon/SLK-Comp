@@ -452,8 +452,9 @@ class Tests(unittest.TestCase):
         self.assertIn('ARGV\n', text)
         self.assertNotIn('RAMSET', text)
         self.assertRegex(text, r'(?m)^RAMIK \d+"\d+"$')
-        self.assertIn('FRAMEPUSH ', text)
-        self.assertIn('FRAMEPOP ', text)
+        # 再帰フレームは FRAMEPUSH/POP ではなく HALLOC/HFREE の退避ブロックで保存する
+        self.assertIn('HALLOC ', text)
+        self.assertIn('HFREE ', text)
         from silk_vm import VM
         vm = VM(text, args=['sample.txt'])
         self.assertEqual(vm.run(), ['120'])

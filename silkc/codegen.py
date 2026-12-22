@@ -2456,8 +2456,11 @@ class Codegen:
         if name == 'puts':
             if len(args) != 1:
                 raise CompileError('puts は引数1個です', line)
-            value, _ = self.val(args[0])
-            self.emit('PRINT', value)
+            if self.snowleo and args[0][0] == 'str':
+                self.print_literal(args[0][1])
+            else:
+                value = self.cstring_text(args[0]) if self.snowleo else self.val(args[0])[0]
+                self.emit('PRINT', value)
             result = dest or self.tmp()
             self.ram_imm(result, '0')
             return result, 'val'
@@ -2566,6 +2569,10 @@ class Codegen:
         cmd, nargs, ret, rty = spec
         if len(args) != nargs:
             raise CompileError(f'{name} は引数 {nargs} 個です', line)
+        if self.snowleo and name == 'print' and args[0][0] == 'str':
+            # print("文字列"): リテラルは文字コード配列ではなく表示用の文字列として出力する
+            self.print_literal(args[0][1])
+            return None, 'void'
         addrs = [self.val(a)[0] for a in args]
         self.emit(cmd, *addrs)
         if ret is None:
@@ -2929,6 +2936,23 @@ class Codegen:
         if not args or args[0][0] != 'str':
             raise CompileError('printf の書式文字列は文字列リテラルにしてください', line)
         fmt = args[0][1]
+        if self.snowleo:
+            from .snowleo import ansi_to_snowleo
+            fmt = ansi_to_snowleo(fmt)          # \033[31m などの ANSI 色指定 -> \#RRGGBB|
+            from .snowleo import CLEAR_MARK
+            if CLEAR_MARK in fmt:
+                head, tail = fmt.split(CLEAR_MARK, 1)
+                if '%' in head:
+                    fmt = fmt.replace(CLEAR_MARK, '')    # 変換指定をまたぐ消去は表現できないので無視
+                else:
+                    if head.replace('/n', ''):
+                        self.printf([('str', head)], None, line)
+                    self.emit('CLEAR')                   # ESC[2J -> CLEAR 命令
+                    if tail == '' and len(args) == 1:
+                        result = dest or self.tmp()
+                        self.ram_imm(result, '0')
+                        return result, 'val'
+                    return self.printf([('str', tail)] + list(args[1:]), dest, line)
         trailing_newline = fmt.endswith('/n')
         if trailing_newline:
             fmt = fmt[:-2]
@@ -2953,7 +2977,7 @@ class Codegen:
             if pos >= len(values):
                 raise CompileError('printf の引数が不足しています', line)
             if spec == 's':
-                pieces.append(('value', values[pos]))
+                pieces.append(('cstr' if self.snowleo else 'value', values[pos]))
             else:
                 if spec in ('e', 'E', 'g', 'G'):
                     raise CompileError('指数形式の printf は未対応です', line)
@@ -2970,6 +2994,8 @@ class Codegen:
         for kind, item in pieces:
             if kind == 'literal':
                 value = self.const(item)
+            elif kind == 'cstr':
+                value = self.cstring_text(item)
             else:
                 value, _ = self.val(item)
             joined = self.tmp()
@@ -2990,20 +3016,63 @@ class Codegen:
             self.emit('PLUS', result, self.const('1')); self.ret_to(result, 2)
         return result, 'val'
 
+    def print_literal(self, text):
+        """snowleo: print/puts の文字列リテラル。ESC[2J は CLEAR 命令にして、残りの文字列を出力する。"""
+        from .snowleo import ansi_to_snowleo, CLEAR_MARK
+        segs = ansi_to_snowleo(text).split(CLEAR_MARK)
+        for k, seg in enumerate(segs):
+            if k:
+                self.emit('CLEAR')
+            if seg or len(segs) == 1:
+                self.emit('PRINT', self.cstring_text(('str', seg)))
+
+    def cstring_text(self, item):
+        """snowleo: C文字列(文字コードが並ぶ0終端の配列)を表示用の文字列(1つの値)にする。
+
+        リテラルはそのまま定数にし、それ以外はポインタをたどって CCHR(コード→文字)と CAT で連結する。
+        """
+        if item[0] == 'str':
+            from .snowleo import ansi_to_snowleo, CLEAR_MARK
+            text = ansi_to_snowleo(item[1]).replace(CLEAR_MARK, '')
+            if '"' not in text and '/n' not in text:
+                return self.const(text)
+        pointer, _ = self.val(item)
+        ptr, code, char, text = self.tmp(), self.tmp(), self.tmp(), self.tmp()
+        self.copy(ptr, pointer)
+        self.copy(text, self.const(''))
+        loop, done = self.newlabel(), self.newlabel()
+        self.emit('LAB', loop)
+        self.emit('RAMOK', ptr); self.ret_to(code, 2)
+        self.emit_jump(self.emit_if(code, self.const('0')), done, True)
+        self.emit_jump(self.emit_if(code, self.const('')), done, True)
+        self.emit('CCHR', code); self.ret_to(char, 2)
+        self.emit('CAT', text, char); self.ret_to(text, 2)
+        self.emit('PLUS', ptr, self.const('1')); self.ret_to(ptr, 2)
+        self.goto(loop)
+        self.emit('LAB', done)
+        return text
+
+    def activation_cells(self):
+        """退避/復元コード専用の作業セル。フレーム表(再帰時に退避されるセル)に含めない。
+
+        一時セル(tmp)を使うと、再帰した内側の呼び出しが同じ呼び出し位置の作業セルを上書きしたり、
+        復元ループが自分のループ変数を復元してしまう。そこで退避ブロックは後入れ先出しの連結リスト
+        (cur = 最新ブロック、ブロック末尾に1つ前の cur を保存)で管理し、復元時に cur から読み直す。
+        """
+        if not hasattr(self, '_act_cells'):
+            names = ('table', 'count', 'size', 'block', 'index', 'entry', 'address', 'value', 'slot', 'link', 'cur')
+            self._act_cells = {n: self.alloc(1, f'<activation {n}>', track=False) for n in names}
+        return self._act_cells
+
     def activation_save(self, info):
         """Save a callee's static activation cells in a heap block.
 
-        This emits only existing SILK operations. The extra final cell keeps a
-        return value safe while recursive activation cells are restored.
+        Block layout: [saved cells...][return value][previous cur].
         """
-        state = {
-            'table': self.tmp(), 'count': self.tmp(), 'size': self.tmp(),
-            'block': self.tmp(), 'index': self.tmp(), 'entry': self.tmp(),
-            'address': self.tmp(), 'value': self.tmp(), 'slot': self.tmp(),
-        }
-        self.emit('RAMOK', info['frame_ptr_cell']); self.ret_to(state['table'], 2)
-        self.emit('RAMOK', info['frame_count_cell']); self.ret_to(state['count'], 2)
-        self.emit('PLUS', state['count'], self.const('1')); self.ret_to(state['size'], 2)
+        state = dict(self.activation_cells())
+        self.emit('RAMO', info['frame_ptr_cell']); self.ret_to(state['table'], 2)
+        self.emit('RAMO', info['frame_count_cell']); self.ret_to(state['count'], 2)
+        self.emit('PLUS', state['count'], self.const('2')); self.ret_to(state['size'], 2)
         self.emit('HALLOC', state['size']); self.ret_to(state['block'], 2)
         failed = self.newlabel(); allocated = self.newlabel()
         no_block = self.emit_if(state['block'], self.const('0'))
@@ -3021,6 +3090,11 @@ class Codegen:
         self.emit('PLUS', state['index'], self.const('1')); self.ret_to(state['index'], 2)
         self.goto(loop)
         self.emit('LAB', done)
+        # 1つ前の cur をブロック末尾へ保存し、cur を今回のブロックにする
+        self.emit('PLUS', state['block'], state['count']); self.ret_to(state['slot'], 2)
+        self.emit('PLUS', state['slot'], self.const('1')); self.ret_to(state['slot'], 2)
+        self.emit(f"RAMIK {state['slot']}\"{state['cur']}\"")
+        self.copy(state['cur'], state['block'])
         self.goto(allocated)
         self.emit('LAB', failed)
         self.emit('EXIT')
@@ -3029,11 +3103,16 @@ class Codegen:
 
     def activation_restore(self, info, state, result_dest=None):
         """Restore one activation and release its heap snapshot."""
+        state = self.activation_cells()
+        # 呼び出し中に作業セルが上書きされているので、すべて読み直す
+        self.emit('RAMO', info['frame_ptr_cell']); self.ret_to(state['table'], 2)
+        self.emit('RAMO', info['frame_count_cell']); self.ret_to(state['count'], 2)
+        self.emit('PLUS', state['count'], self.const('2')); self.ret_to(state['size'], 2)
+        self.emit('RAMO', state['cur']); self.ret_to(state['block'], 2)
         if result_dest is not None:
-            value = self.tmp(); slot = self.tmp()
-            self.emit('RAMOK', info['retval']); self.ret_to(value, 2)
-            self.emit('PLUS', state['block'], state['count']); self.ret_to(slot, 2)
-            self.emit(f"RAMIK {slot}\"{value}\"")
+            self.emit('RAMO', info['retval']); self.ret_to(state['value'], 2)
+            self.emit('PLUS', state['block'], state['count']); self.ret_to(state['slot'], 2)
+            self.emit(f"RAMIK {state['slot']}\"{state['value']}\"")
 
         self.ram_imm(state['index'], '0')
         loop, done = self.newlabel(), self.newlabel()
@@ -3049,10 +3128,14 @@ class Codegen:
         self.emit('LAB', done)
 
         if result_dest is not None:
-            value = self.tmp(); slot = self.tmp()
-            self.emit('PLUS', state['block'], state['count']); self.ret_to(slot, 2)
-            self.emit('RAMOK', slot); self.ret_to(value, 2)
-            self.copy(result_dest, value)
+            self.emit('PLUS', state['block'], state['count']); self.ret_to(state['slot'], 2)
+            self.emit('RAMOK', state['slot']); self.ret_to(state['value'], 2)
+            self.copy(result_dest, state['value'])
+        # cur を1つ前のブロックへ戻してから解放する
+        self.emit('PLUS', state['block'], state['count']); self.ret_to(state['slot'], 2)
+        self.emit('PLUS', state['slot'], self.const('1')); self.ret_to(state['slot'], 2)
+        self.emit('RAMOK', state['slot']); self.ret_to(state['link'], 2)
+        self.copy(state['cur'], state['link'])
         self.emit('HFREE', state['block'], state['size'])
 
     def call_user(self, n, dest, want=True):

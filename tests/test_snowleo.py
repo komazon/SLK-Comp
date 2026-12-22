@@ -159,5 +159,86 @@ class FprintfTests(unittest.TestCase):
             build('int main(void){ fprintf(0, "x"); return 0; }')
 
 
+class ColorCodeTests(unittest.TestCase):
+    """Snowleo Kernel は文字列中の \\#RRGGBB| を描画せず、以降の文字をその色にする。"""
+
+    def test_backslash_hash_escape_passes_through_to_print(self):
+        out, _ = run('int main(void){ printf("\\#008080|hello\\n"); return 0; }')
+        self.assertEqual(out, ['\\#008080|hello'])
+
+    def test_color_code_can_be_built_with_putchar(self):
+        out, _ = run('int main(void){ putchar(92); putchar(35); putchar(48); putchar(124); putchar(65); putchar(10); return 0; }')
+        self.assertEqual(out, ['\\#0|A'])
+
+    def test_snowleo_header_color_macros_concatenate(self):
+        text, _ = compile_c('#include "snowleo.h"\nint main(void){ printf(SL_RED "error" SL_WHITE " ok\\n"); return 0; }',
+                            target='snowleo', include_dirs=[os.path.join(ROOT, 'include')])
+        vm = Kernel(text.split('\n')[:-1], 1024, '')
+        self.assertEqual(vm.run(500000), ['\\#ff0000|error\\#ffffff| ok'])
+
+
+class CallAndStringTests(unittest.TestCase):
+    def test_function_arguments_and_return_values(self):
+        out, _ = run('int g(int n){ if(n<2) return 1; return n+1; } int main(void){ printf("%d %d\\n", g(1), g(5)); return 0; }')
+        self.assertEqual(out, ['1 6'])
+
+    def test_recursion(self):
+        src = ('int f(int n){ if(n<2) return 1; return n*f(n-1); } '
+               'int fib(int n){ return n<2?n:fib(n-1)+fib(n-2); } '
+               'int main(void){ printf("%d %d\\n", f(5), fib(7)); return 0; }')
+        self.assertEqual(run(src, ram=4096)[0], ['120 13'])
+
+    def test_mutual_recursion_and_locals_survive(self):
+        src = ('int ev(int n); int od(int n){ return n==0?0:ev(n-1); } int ev(int n){ return n==0?1:od(n-1); } '
+               'int f(int n){ int a=n*10; if(n>0){ int r=f(n-1); return a+r; } return a; } '
+               'int main(void){ printf("%d %d %d\\n", ev(4), ev(5), f(3)); return 0; }')
+        self.assertEqual(run(src, ram=4096)[0], ['1 0 60'])
+
+    def test_printf_percent_s_prints_the_string(self):
+        out, _ = run('int main(void){ char b[8]; b[0]=72; b[1]=105; b[2]=0; printf("[%s] [%s] %d\\n", b, "lit", 3); return 0; }')
+        self.assertEqual(out, ['[Hi] [lit] 3'])
+
+    def test_puts_and_print_literal(self):
+        out, _ = run('int main(void){ char *p="hello"; puts(p); puts("world"); print("hi there"); return 0; }')
+        self.assertEqual(out, ['hello', 'world', 'hi there'])
+
+    def test_percent_s_can_carry_color_code(self):
+        out, _ = run('int main(void){ printf("%s%s\\n", "\\#ff0000|", "red"); return 0; }')
+        self.assertEqual(out, ['\\#ff0000|red'])
+
+
+class AnsiColorTests(unittest.TestCase):
+    """標準Cの ANSI エスケープ(<stdio.h> の printf だけ)で色を付けられる。"""
+
+    def test_basic_sgr_colors_and_reset(self):
+        out, _ = run('int main(void){ printf("\\033[31mred\\033[0m ok\\n"); return 0; }')
+        self.assertEqual(out, ['\\#cd0000|red\\#ffffff| ok'])
+
+    def test_bright_256_and_truecolor(self):
+        src = ('int main(void){ puts("\\033[94mblue"); print("\\e[38;2;1;2;3mrgb"); '
+               'printf("\\033[38;5;208mo\\n"); return 0; }')
+        self.assertEqual(run(src)[0], ['\\#5c5cff|blue', '\\#010203|rgb', '\\#ff8700|o'])
+
+    def test_unrepresentable_sequences_are_dropped(self):
+        out, _ = run('int main(void){ printf("\\033[1m\\033[48;5;17mA\\033[HB\\n"); return 0; }')
+        self.assertEqual(out, ['AB'])
+
+    def test_clear_screen_becomes_clear_instruction(self):
+        out, _ = run('int main(void){ printf("old\\n"); printf("\\033[2J\\033[H"); printf("\\033[2Jnew %d\\n", 7); '
+                     'puts("\\033[2J"); print("x"); return 0; }')
+        self.assertEqual(out, ['old', '<CLEAR>', '<CLEAR>', 'new 7', '<CLEAR>', 'x'])
+
+    def test_fprintf_stderr_with_ansi(self):
+        out, _ = run('int main(void){ fprintf(stderr, "\\033[91merr:\\033[0m %d\\n", 5); return 0; }')
+        self.assertEqual(out, ['\\#ff0000|err:\\#ffffff| 5'])
+
+
+class OneCharLineTests(unittest.TestCase):
+    def test_no_instruction_line_is_shorter_than_two_characters(self):
+        text, _ = build('int main(void){ clear(); return 0; }')
+        self.assertFalse([ln for ln in text.split('\n') if ln and len(ln) <= 1], 'カーネルは1文字の行を実行しません')
+        self.assertIn('4 0', text.split('\n'))
+
+
 if __name__ == '__main__':
     unittest.main()
