@@ -31,8 +31,14 @@ KERNEL_OPCODES = {
     'APPEND': 31, 'PWD': 32, 'RAND': 33, 'H': 34, 'M': 35, 'S': 36,
     'MO': 37, 'D': 38, 'Y': 39, 'JT': 40, 'JF': 41, 'PROG': 42,
     'NSPLIT': 43, 'HIKI': 44,
+    'CURSOR': 45,       # Snowleo_Kernel_464b86: 引数1=行 引数2=その行の何文字目か (1始まり)。
+                        # ラベルマーカー "45名前" と数値が衝突するため、出力時に 51 として出す(下の例)
     'PENDOT_RAW': 50,   # 色(#RRGGBB)・X・Y を即値で受け取りペンで1点描く
 }
+
+# カーソル位置命令の実コード。46は終了制御値・47以降は未定義のため 51 を使う。
+# 新しい sb3 で確認できるまで仮の値。変更する場合はこの1行だけ直せばよい。
+CURSOR_OPCODE = 51
 
 SNOWLEO_RAM_DEFAULT = 1024   # sb3 の ram容量 変数の値
 
@@ -44,7 +50,10 @@ _ANSI_CSI = re.compile(r'\x1b\[([0-9;?]*)([ -/]*)([@-~])')
 _ANSI_BASE = ['000000', 'cd0000', '00cd00', 'cdcd00', '0000ee', 'cd00cd', '00cdcd', 'e5e5e5']
 _ANSI_BRIGHT = ['7f7f7f', 'ff0000', '00ff00', 'ffff00', '5c5cff', 'ff00ff', '00ffff', 'ffffff']
 DEFAULT_TEXT_COLOR = 'ffffff'    # カーネルの CLICOLOR の初期値
+DEFAULT_BG_COLOR = ''            # 背景なし(ステージの背景色のまま)。塗りつぶすなら '000000' など
 CLEAR_MARK = '\ue000'            # 画面消去(ESC[2J)の目印。呼び出し側が CLEAR 命令にする
+CURSOR_MARK = '\ue001'           # カーソル位置(ESC[行;列H)の目印。呼び出し側が CURSOR 命令にする
+COLOR_SEP = '\\'                 # 文字色 \#RRGGBB| と背景色 ¥RRGGBB¥ を並べるときの区切り
 
 
 def _xterm256(n):
@@ -61,46 +70,83 @@ def _xterm256(n):
 
 
 def ansi_to_snowleo(text):
-    """標準Cの ANSI エスケープ(printf("\\033[31m...") など)を Snowleo Kernel の \\#RRGGBB| に変換する。
+    """標準Cの ANSI エスケープ(printf("\\033[31m...") など)を Snowleo Kernel の色コードに変換する。
 
     * 文字色 30~37 / 90~97 / 38;5;n / 38;2;r;g;b / 39(既定色) / 0(リセット) -> \\#RRGGBB|
+    * 背景色 40~47 / 100~107 / 48;5;n / 48;2;r;g;b / 49 -> ¥RRGGBB¥
+      (Snowleo_Kernel_464b86 の背景記法。文字色と並べるときは \\#..|¥..¥ のように続ける)
+    * 反転 7 / 27: 文字色と背景色を入れ替える(既定は 白/黒。リセット 0 で戻る)
     * ESC[2J / ESC[3J (画面消去) は目印 CLEAR_MARK にし、呼び出し側が CLEAR 命令にする
-    * 背景色・太字・反転などカーネルが表現できない指定、カーソル移動は取り除く
+    * ESC[行;列H / ESC[列G (カーソル移動) は目印 CURSOR_MARK+行,列 にし、呼び出し側が CURSOR 命令にする
+    * 太字など上記以外でカーネルが表現できない指定は取り除く
     * 実行時に作られる文字列(%s の中身など)の ESC は対象外
     """
     if '\x1b' not in text:
         return text
 
     def sgr(match):
-        params, final = match.group(1), match.group(3)
+        params, inter, final = match.group(1), match.group(2), match.group(3)
         if final == 'J' and params in ('2', '3'):
             return CLEAR_MARK             # 画面消去 -> CLEAR 命令
+        if final in 'Hf' and not inter:
+            r, _, c = params.partition(';')
+            row = int(r) if r.isdigit() else 1
+            col = int(c) if c.isdigit() else 1
+            return CURSOR_MARK + f'{max(row, 1)},{max(col, 1)}'   # -> CURSOR 命令 (1始まり)
         if final != 'm':
-            return ''                     # カーソル移動などは表現できないので捨てる
+            return ''                     # その他(カーソル移動など)は表現できないので捨てる
         nums = [int(x) if x.isdigit() else 0 for x in (params.split(';') if params else ['0'])]
-        color, i = None, 0
+        fg, bg = None, None               # None=変化なし / ''=背景なし / 'rrggbb'=色
+        reverse = False
+        i = 0
         while i < len(nums):
             n = nums[i]
-            if n == 0 or n == 39:
-                color = DEFAULT_TEXT_COLOR
+            if n == 0:
+                fg, bg, reverse = DEFAULT_TEXT_COLOR, DEFAULT_BG_COLOR, False
+            elif n == 39:
+                fg = DEFAULT_TEXT_COLOR
+            elif n == 49:
+                bg = DEFAULT_BG_COLOR
+            elif n == 7:
+                reverse = True
+            elif n == 27:
+                reverse = False
             elif 30 <= n <= 37:
-                color = _ANSI_BASE[n - 30]
+                fg = _ANSI_BASE[n - 30]
             elif 90 <= n <= 97:
-                color = _ANSI_BRIGHT[n - 90]
+                fg = _ANSI_BRIGHT[n - 90]
+            elif 40 <= n <= 47:
+                bg = _ANSI_BASE[n - 40]
+            elif 100 <= n <= 107:
+                bg = _ANSI_BRIGHT[n - 100]
             elif n in (38, 48):
                 kind = nums[i + 1] if i + 1 < len(nums) else 0
+                rgb = None
                 if kind == 5 and i + 2 < len(nums):
-                    if n == 38:
-                        color = _xterm256(max(0, min(255, nums[i + 2])))
+                    rgb = _xterm256(max(0, min(255, nums[i + 2])))
                     i += 2
                 elif kind == 2 and i + 4 < len(nums):
-                    if n == 38:
-                        color = '%02x%02x%02x' % tuple(max(0, min(255, v)) for v in nums[i + 2:i + 5])
+                    rgb = '%02x%02x%02x' % tuple(max(0, min(255, v)) for v in nums[i + 2:i + 5])
                     i += 4
                 else:
                     i += 1
+                if rgb is not None:
+                    if n == 38:
+                        fg = rgb
+                    else:
+                        bg = rgb
             i += 1
-        return '\\#' + color + '|' if color else ''
+        if reverse:                       # 反転: 文字色と背景色を入れ替える(未指定側は既定色)
+            cur_fg = fg if fg is not None else DEFAULT_TEXT_COLOR
+            cur_bg = bg if bg is not None else DEFAULT_BG_COLOR
+            fg = cur_bg if cur_bg else DEFAULT_BG_COLOR or DEFAULT_TEXT_COLOR
+            bg = cur_fg
+        out = ''
+        if fg is not None:
+            out += '\\#' + fg + '|'
+        if bg is not None:
+            out += COLOR_SEP + '¥' + bg + '¥' if bg else COLOR_SEP + '¥¥'
+        return out
     text = _ANSI_CSI.sub(sgr, text)
     return text.replace('\x1b', '')
 
