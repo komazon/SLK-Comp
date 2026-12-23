@@ -182,6 +182,8 @@ class Kernel:
             n = None
         if n == 50:
             self.out.append(f'<PEN {p2} {p3} {p4}>'); self.setret(); return
+        if n == 51:
+            self.out.append(f'<CURSOR {p2} {p3}>'); self.setret(); return
         if n is None or n < 1 or n > 44:
             return
         if n == 1:

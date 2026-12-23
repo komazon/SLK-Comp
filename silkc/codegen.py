@@ -2939,15 +2939,16 @@ class Codegen:
         if self.snowleo:
             from .snowleo import ansi_to_snowleo
             fmt = ansi_to_snowleo(fmt)          # \033[31m などの ANSI 色指定 -> \#RRGGBB|
-            from .snowleo import CLEAR_MARK
-            if CLEAR_MARK in fmt:
-                head, tail = fmt.split(CLEAR_MARK, 1)
+            from .snowleo import MARK_RE, parse_mark, strip_marks
+            m = MARK_RE.search(fmt)
+            if m:
+                head, tail = fmt[:m.start()], fmt[m.end():]
                 if '%' in head:
-                    fmt = fmt.replace(CLEAR_MARK, '')    # 変換指定をまたぐ消去は表現できないので無視
+                    fmt = strip_marks(fmt)               # 変換指定をまたぐ画面消去・カーソル移動は無視
                 else:
                     if head.replace('/n', ''):
                         self.printf([('str', head)], None, line)
-                    self.emit('CLEAR')                   # ESC[2J -> CLEAR 命令
+                    self.emit_mark(parse_mark(m.group()))
                     if tail == '' and len(args) == 1:
                         result = dest or self.tmp()
                         self.ram_imm(result, '0')
@@ -3016,15 +3017,22 @@ class Codegen:
             self.emit('PLUS', result, self.const('1')); self.ret_to(result, 2)
         return result, 'val'
 
+    def emit_mark(self, mark):
+        """ANSI 由来の目印(画面消去・カーソル位置)を命令にする。"""
+        if mark[0] == 'clear':
+            self.emit('CLEAR')
+        else:
+            self.emit('CURSOR_RAW', str(mark[1]), str(mark[2]))
+
     def print_literal(self, text):
-        """snowleo: print/puts の文字列リテラル。ESC[2J は CLEAR 命令にして、残りの文字列を出力する。"""
-        from .snowleo import ansi_to_snowleo, CLEAR_MARK
-        segs = ansi_to_snowleo(text).split(CLEAR_MARK)
-        for k, seg in enumerate(segs):
-            if k:
-                self.emit('CLEAR')
-            if seg or len(segs) == 1:
-                self.emit('PRINT', self.cstring_text(('str', seg)))
+        """snowleo: print/puts の文字列リテラル。ESC[2J / ESC[r;cH は命令にして、文字列を順に出力する。"""
+        from .snowleo import ansi_to_snowleo, MARK_RE, parse_mark
+        parts = MARK_RE.split(ansi_to_snowleo(text))     # 偶数番目=文字列、奇数番目=目印
+        for k, part in enumerate(parts):
+            if k % 2:
+                self.emit_mark(parse_mark(part))
+            elif part or len(parts) == 1:
+                self.emit('PRINT', self.cstring_text(('str', part)))
 
     def cstring_text(self, item):
         """snowleo: C文字列(文字コードが並ぶ0終端の配列)を表示用の文字列(1つの値)にする。
@@ -3032,8 +3040,8 @@ class Codegen:
         リテラルはそのまま定数にし、それ以外はポインタをたどって CCHR(コード→文字)と CAT で連結する。
         """
         if item[0] == 'str':
-            from .snowleo import ansi_to_snowleo, CLEAR_MARK
-            text = ansi_to_snowleo(item[1]).replace(CLEAR_MARK, '')
+            from .snowleo import ansi_to_snowleo, strip_marks
+            text = strip_marks(ansi_to_snowleo(item[1]))
             if '"' not in text and '/n' not in text:
                 return self.const(text)
         pointer, _ = self.val(item)

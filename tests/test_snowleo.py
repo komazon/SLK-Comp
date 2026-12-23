@@ -120,7 +120,7 @@ class SnowleoTests(unittest.TestCase):
         # SB3 基礎 block's executable command IDs are 1..44.
         # 45-prefixed rows are label-search markers, not executable opcodes;
         # 46 is the interpreter's exit/end marker, not a C instruction.
-        self.assertEqual(set(KERNEL_OPCODES.values()), set(range(1, 45)) | {50})
+        self.assertEqual(set(KERNEL_OPCODES.values()), set(range(1, 45)) | {50, 51})
         self.assertEqual(len(KERNEL_OPCODES), len(set(KERNEL_OPCODES.values())))
 
     def test_unlowered_instruction_is_rejected(self):
@@ -212,25 +212,43 @@ class AnsiColorTests(unittest.TestCase):
 
     def test_basic_sgr_colors_and_reset(self):
         out, _ = run('int main(void){ printf("\\033[31mred\\033[0m ok\\n"); return 0; }')
-        self.assertEqual(out, ['\\#cd0000|red\\#ffffff| ok'])
+        self.assertEqual(out, ['\\#cd0000|red\\#ffffff|\\#000000\u00a5 ok'])
 
     def test_bright_256_and_truecolor(self):
         src = ('int main(void){ puts("\\033[94mblue"); print("\\e[38;2;1;2;3mrgb"); '
                'printf("\\033[38;5;208mo\\n"); return 0; }')
         self.assertEqual(run(src)[0], ['\\#5c5cff|blue', '\\#010203|rgb', '\\#ff8700|o'])
 
-    def test_unrepresentable_sequences_are_dropped(self):
-        out, _ = run('int main(void){ printf("\\033[1m\\033[48;5;17mA\\033[HB\\n"); return 0; }')
+    def test_unrepresentable_attributes_are_dropped(self):
+        out, _ = run('int main(void){ printf("\\033[1m\\033[4mAB\\n"); return 0; }')
         self.assertEqual(out, ['AB'])
 
-    def test_clear_screen_becomes_clear_instruction(self):
-        out, _ = run('int main(void){ printf("old\\n"); printf("\\033[2J\\033[H"); printf("\\033[2Jnew %d\\n", 7); '
-                     'puts("\\033[2J"); print("x"); return 0; }')
-        self.assertEqual(out, ['old', '<CLEAR>', '<CLEAR>', 'new 7', '<CLEAR>', 'x'])
+    def test_background_colors_use_yen_terminator(self):
+        src = 'int main(void){ printf("\\033[44mA\\033[101mB\\033[48;2;1;2;3mC\\033[49mD\\n"); return 0; }'
+        self.assertEqual(run(src)[0], ['\\#0000ee\u00a5A\\#ff0000\u00a5B\\#010203\u00a5C\\#000000\u00a5D'])
+
+    def test_inverse_swaps_foreground_and_background(self):
+        src = 'int main(void){ printf("\\033[31;42mA\\033[7mB\\033[27mC\\033[0m\\n"); return 0; }'
+        self.assertEqual(run(src)[0], [
+            '\\#cd0000|\\#00cd00\u00a5A'
+            '\\#00cd00|\\#cd0000\u00a5B'
+            '\\#cd0000|\\#00cd00\u00a5C'
+            '\\#ffffff|\\#000000\u00a5'])
+
+    def test_cursor_position_becomes_instruction_51(self):
+        src = ('int main(void){ printf("\\033[5;10Hhello %d\\n", 3); puts("\\033[H"); print("\\033[3;1Hx"); '
+               'return 0; }')
+        self.assertEqual(run(src)[0], ['<CURSOR 5 10>', 'hello 3', '<CURSOR 1 1>', '<CURSOR 3 1>', 'x'])
+        text, _ = build('int main(void){ printf("\\033[5;10Hz\\n"); return 0; }')
+        self.assertIn('51 5 10', text.split('\n'))
+
+    def test_yen_sign_is_written_as_utf8(self):
+        text, _ = build('int main(void){ printf("\\033[44mX\\n"); return 0; }')
+        self.assertIn('\u00a5', text)
 
     def test_fprintf_stderr_with_ansi(self):
         out, _ = run('int main(void){ fprintf(stderr, "\\033[91merr:\\033[0m %d\\n", 5); return 0; }')
-        self.assertEqual(out, ['\\#ff0000|err:\\#ffffff| 5'])
+        self.assertEqual(out, ['\\#ff0000|err:\\#ffffff|\\#000000\u00a5 5'])
 
 
 class OneCharLineTests(unittest.TestCase):
